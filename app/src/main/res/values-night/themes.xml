@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dark window background prevents a white flash between splash screen exit and Compose first draw. -->
+    <style name="Theme.Flamingo" parent="android:Theme.Material.NoActionBar">
+        <item name="android:forceDarkAllowed">false</item>
+        <item name="android:windowBackground">@android:color/black</item>
+    </style>
+
+    <style name="Theme.Flamingo.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">#2E0F2C</item>
+        <item name="windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+        <item name="postSplashScreenTheme">@style/Theme.Flamingo</item>
+    </style>
+</resources>

@@ -1,0 +1,58 @@
+package dev.charana.flamingo.manualrun
+
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import dev.charana.flamingo.R
+import dev.charana.flamingo.worker.FileOrganizerWorker
+import dev.charana.flamingo.worker.RunNotificationChannels
+
+/**
+ * Lightweight foreground service shown only while the app is in the background during
+ * an in-process manual run ([RulesViewModel]), so the system is less likely to kill the process.
+ */
+class ManualRunForegroundService : Service() {
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        RunNotificationChannels.ensure(this)
+    }
+
+    override fun onStartCommand(
+        intent: Intent?,
+        flags: Int,
+        startId: Int,
+    ): Int {
+        RunNotificationChannels.ensure(this)
+        val title = getString(R.string.notification_running, getString(R.string.app_name))
+        val notification =
+            NotificationCompat
+                .Builder(this, FileOrganizerWorker.CHANNEL_ID)
+                .setContentTitle(title)
+                .setContentText(getString(R.string.notification_preparing))
+                .setSmallIcon(R.drawable.ic_notification)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setProgress(0, 0, true)
+                .build()
+        startForeground(
+            NOTIFICATION_ID,
+            notification,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+        )
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        stopForeground(Service.STOP_FOREGROUND_REMOVE)
+        super.onDestroy()
+    }
+
+    companion object {
+        private const val NOTIFICATION_ID = 9001
+    }
+}

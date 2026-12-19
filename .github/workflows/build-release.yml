@@ -1,0 +1,413 @@
+# Manual-only release build (workflow_dispatch). No push/tag triggers.
+#
+# - Main/tag build: creates stable v{versionName}.
+# - Non-main branch build: creates draft prerelease v{versionName}-Preview-{run number}.
+# - Build toggles (built in parallel via matrix jobs):
+#     - build_fdroid: flamingo-v{version}-fdroid.apk   (F-Droid distribution flavor)
+#     - build_github: flamingo-v{version}-github.apk   (GitHub Releases / sideload; GitHub distribution flavor)
+#     - build_offline: flamingo-v{version}-offline.apk (no INTERNET; offline distribution flavor)
+#     - build_playstore: flamingo-v{version}-playstore.aab (Play Store upload; workflow artifact only, not attached to GitHub Release)
+# - GitHub Release: always draft; publish from the Releases UI when ready.
+# - Run from any branch (e.g. main); the tagged commit is the commit that was built.
+#
+# Optional Play Console upload (workflow input play_track):
+# - Requires repository secret PLAY_SERVICE_ACCOUNT_JSON_B64 = base64-encoded Google Play service account JSON
+#   (Google Cloud: enable Play Android Developer API, create key; Play Console: add service account and grant access to releases and store listing as needed).
+# - Runs Fastlane deploy_internal / deploy_beta / deploy_production last: uploads playstore AAB to the chosen track and
+#   syncs listing from fastlane/metadata/android (screenshots and image assets upload only if PNGs/JPEGs are present there).
+#   Order is intentional so a Play failure does not skip the draft GitHub Release or workflow artifacts.
+# - Tracks: internal (internal testing), beta (open/public testing), production. Choose "none" to skip upload.
+
+name: Build and release
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_fdroid:
+        description: "Build F-Droid APK"
+        required: true
+        default: true
+        type: boolean
+      build_github:
+        description: "Build GitHub APK"
+        required: true
+        default: true
+        type: boolean
+      build_offline:
+        description: "Build Offline APK"
+        required: true
+        default: true
+        type: boolean
+      build_playstore:
+        description: "Build Play Store AAB"
+        required: true
+        default: true
+        type: boolean
+      play_track:
+        description: "Upload AAB + Play listing (needs PLAY_SERVICE_ACCOUNT_JSON_B64). internal / beta (open testing) / production, or none to skip."
+        required: true
+        default: none
+        type: choice
+        options:
+          - none
+          - internal
+          - beta
+          - production
+
+permissions:
+  contents: read
+
+# Node 20 actions are deprecated; official actions below use Node 24. Third-party actions
+# still on node20 (e.g. softprops/action-gh-release) run on Node 24 when this is set.
+# https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  # Validate inputs, resolve versionName, and construct the dynamic flavor matrix once.
+  meta:
+    name: Prepare release matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      matrix: ${{ steps.resolve.outputs.matrix }}
+      has_github_release_assets: ${{ steps.resolve.outputs.has_github_release_assets }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validate build target
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.build_fdroid }}" != "true" ] && [ "${{ inputs.build_github }}" != "true" ] && [ "${{ inputs.build_offline }}" != "true" ] && [ "${{ inputs.build_playstore }}" != "true" ]; then
+            echo "Enable at least one build toggle."
+            exit 1
+          fi
+          if [ "${{ inputs.play_track }}" != "none" ] && [ "${{ inputs.build_playstore }}" != "true" ]; then
+            echo "Play upload requires build_playstore=true."
+            exit 1
+          fi
+
+      - name: Resolve version and build matrix
+        id: resolve
+        env:
+          BUILD_FDROID: ${{ inputs.build_fdroid }}
+          BUILD_GITHUB: ${{ inputs.build_github }}
+          BUILD_OFFLINE: ${{ inputs.build_offline }}
+          BUILD_PLAYSTORE: ${{ inputs.build_playstore }}
+        run: |
+          set -euo pipefail
+          VERSION=$(grep -oE 'versionName = "[^"]+"' app/build.gradle.kts | head -1 | sed -E 's/versionName = "([^"]+)"/\1/')
+          if [ -z "$VERSION" ]; then
+            echo "Could not parse versionName from app/build.gradle.kts"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Building versionName=$VERSION (tag will be v${VERSION})"
+
+          MATRIX=$(VERSION="$VERSION" python3 - <<'PY'
+          import json, os
+
+          version = os.environ["VERSION"]
+          candidates = [
+              (
+                  os.environ["BUILD_FDROID"] == "true",
+                  {
+                      "flavor": "fdroid",
+                      "task": ":app:assembleFdroidRelease",
+                      "source_path": "app/build/outputs/apk/fdroid/release/app-fdroid-release.apk",
+                      "asset_name": f"flamingo-v{version}-fdroid.apk",
+                  },
+              ),
+              (
+                  os.environ["BUILD_GITHUB"] == "true",
+                  {
+                      "flavor": "github",
+                      "task": ":app:assembleGithubRelease",
+                      "source_path": "app/build/outputs/apk/github/release/app-github-release.apk",
+                      "asset_name": f"flamingo-v{version}-github.apk",
+                  },
+              ),
+              (
+                  os.environ["BUILD_OFFLINE"] == "true",
+                  {
+                      "flavor": "offline",
+                      "task": ":app:assembleOfflineRelease",
+                      "source_path": "app/build/outputs/apk/offline/release/app-offline-release.apk",
+                      "asset_name": f"flamingo-v{version}-offline.apk",
+                  },
+              ),
+              (
+                  os.environ["BUILD_PLAYSTORE"] == "true",
+                  {
+                      "flavor": "playstore",
+                      "task": ":app:bundlePlaystoreRelease",
+                      "source_path": "app/build/outputs/bundle/playstoreRelease/app-playstore-release.aab",
+                      "asset_name": f"flamingo-v{version}-playstore.aab",
+                  },
+              ),
+          ]
+
+          entries = [entry for enabled, entry in candidates if enabled]
+          # Only one parallel matrix entry writes shared caches to avoid key-reservation races.
+          for index, entry in enumerate(entries):
+              entry["saves_cache"] = index == 0
+
+          print(json.dumps(entries, separators=(",", ":")))
+          PY
+          )
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          if [ "$BUILD_FDROID" = "true" ] || [ "$BUILD_GITHUB" = "true" ] || [ "$BUILD_OFFLINE" = "true" ]; then
+            echo "has_github_release_assets=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_github_release_assets=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Matrix: $MATRIX"
+
+  # Build each enabled flavor in parallel on its own runner.
+  build:
+    needs: meta
+    name: Build ${{ matrix.flavor }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.meta.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: ''
+          log-accepted-android-sdk-licenses: false
+
+      - name: Check Android SDK 37.0 presence
+        id: sdk-check
+        run: |
+          if [ -d "$ANDROID_HOME/platforms/android-37.0" ] && [ -d "$ANDROID_HOME/build-tools/37.0.0" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "Android SDK 37.0 and build-tools 37.0.0 already preinstalled on runner."
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restore Android SDK 37.0
+        id: sdk-cache
+        if: steps.sdk-check.outputs.present != 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            /usr/local/lib/android/sdk/platforms/android-37.0
+            /usr/local/lib/android/sdk/build-tools/37.0.0
+          key: android-sdk-37.0-bt-37.0.0-${{ runner.os }}
+
+      - name: Install Android SDK packages
+        if: steps.sdk-check.outputs.present != 'true'
+        run: |
+          if [ ! -d "$ANDROID_HOME/platforms/android-37.0" ] || [ ! -d "$ANDROID_HOME/build-tools/37.0.0" ]; then
+            sdkmanager --install "platforms;android-37.0" "build-tools;37.0.0" --channel=3
+          else
+            echo "Android SDK 37.0 and build-tools 37.0.0 restored from cache."
+          fi
+
+      - name: Save Android SDK 37.0
+        if: steps.sdk-check.outputs.present != 'true' && matrix.saves_cache && steps.sdk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            /usr/local/lib/android/sdk/platforms/android-37.0
+            /usr/local/lib/android/sdk/build-tools/37.0.0
+          key: android-sdk-37.0-bt-37.0.0-${{ runner.os }}
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: ${{ !matrix.saves_cache }}
+
+      - name: Configure signing
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > flamingo-release.keystore
+          KEY_PASS_EFFECTIVE="${KEY_PASS:-$KS_PASS}"
+          {
+            echo "storeFile=flamingo-release.keystore"
+            echo "storePassword=$KS_PASS"
+            echo "keyPassword=$KEY_PASS_EFFECTIVE"
+            echo "keyAlias=$K_ALIAS"
+          } > keystore.properties
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+          K_ALIAS: ${{ secrets.KEY_ALIAS }}
+
+      - name: Build ${{ matrix.flavor }} release artifact
+        run: |
+          set -euo pipefail
+          gradle_arguments=()
+          if [[ "$GITHUB_REF" == refs/heads/* && "$GITHUB_REF" != refs/heads/main ]]; then
+            gradle_arguments+=("-PpreviewVersionSuffix=-Preview-${GITHUB_RUN_NUMBER}")
+          fi
+          ./gradlew "${{ matrix.task }}" "${gradle_arguments[@]}" --no-configuration-cache
+
+      - name: Collect and rename release asset
+        run: |
+          set -euo pipefail
+          out="release-assets"
+          mkdir -p "$out"
+          source_path="${{ matrix.source_path }}"
+          if [ ! -f "$source_path" ]; then
+            echo "Expected ${{ matrix.flavor }} artifact not found: $source_path"
+            find app/build/outputs -maxdepth 4 \( -name '*.apk' -o -name '*.aab' \) -print || true
+            exit 1
+          fi
+          cp "$source_path" "$out/${{ matrix.asset_name }}"
+          ls -la "$out"
+
+      - name: Remove signing material
+        if: always()
+        run: rm -f flamingo-release.keystore keystore.properties
+
+      - name: Generate GitHub Artifact Attestation
+        uses: actions/attest@v4
+        with:
+          subject-path: 'release-assets/${{ matrix.asset_name }}'
+
+      - name: Upload ${{ matrix.flavor }} release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: flamingo-release-v${{ needs.meta.outputs.version }}-${{ matrix.flavor }}
+          path: release-assets/${{ matrix.asset_name }}
+          if-no-files-found: error
+
+      - name: Upload Play Store mapping file
+        if: matrix.flavor == 'playstore'
+        uses: actions/upload-artifact@v7
+        with:
+          name: flamingo-playstore-mapping-v${{ needs.meta.outputs.version }}
+          path: app/build/outputs/mapping/playstoreRelease/mapping.txt
+          if-no-files-found: ignore
+
+  # Gather built APK assets for the draft GitHub Release, and optionally upload the playstore AAB to Play.
+  # Note: playstore .aab is kept as a workflow artifact only (not attached to the GitHub Release).
+  publish:
+    needs:
+      - meta
+      - build
+    name: Publish release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.meta.outputs.has_github_release_assets == 'true' || inputs.play_track != 'none') }}
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          pattern: flamingo-release-v${{ needs.meta.outputs.version }}-*
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -la release-assets
+
+      # Pass token via `with.token`, not env GITHUB_TOKEN — env-only breaks
+      # `on: release: types: [published]` for downstream workflows (softprops/action-gh-release #770).
+      - name: Create stable draft GitHub Release (tag v${{ needs.meta.outputs.version }})
+        if: needs.meta.outputs.has_github_release_assets == 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        uses: softprops/action-gh-release@v3
+        with:
+          token: ${{ github.token }}
+          draft: true
+          tag_name: v${{ needs.meta.outputs.version }}
+          name: v${{ needs.meta.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          body: |
+            **Release assets**
+          files: release-assets/*.apk
+          generate_release_notes: true
+
+      - name: Create preview draft GitHub Release
+        if: needs.meta.outputs.has_github_release_assets == 'true' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main'
+        uses: softprops/action-gh-release@v3
+        with:
+          token: ${{ github.token }}
+          draft: true
+          prerelease: true
+          make_latest: false
+          tag_name: v${{ needs.meta.outputs.version }}-Preview-${{ github.run_number }}
+          name: v${{ needs.meta.outputs.version }}-Preview-${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          body: |
+            ### In preview
+            - one
+            - two
+            > [!WARNING]
+            > This is a preview build intended for testing. It may contain bugs, unfinished changes, or regressions. Do not install it if you want a stable experience. Back up your Flamingo data before installing and report any problems through the repository's issue tracker.
+            > <sub>Built from `${{ github.ref_name }}` at commit `${{ github.sha }}`</sub>
+          files: release-assets/*.apk
+
+      - name: Checkout repository for Fastlane
+        if: ${{ inputs.play_track != 'none' }}
+        uses: actions/checkout@v7
+        with:
+          clean: false
+
+      - name: Download Play Store mapping file
+        if: ${{ inputs.play_track != 'none' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: flamingo-playstore-mapping-v${{ needs.meta.outputs.version }}
+          path: app/build/outputs/mapping/playstoreRelease
+
+      - name: Write Play service account JSON
+        if: ${{ inputs.play_track != 'none' }}
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON_B64: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PLAY_SERVICE_ACCOUNT_JSON_B64}" ]; then
+            echo "Missing repository secret PLAY_SERVICE_ACCOUNT_JSON_B64 (base64-encoded service account JSON)."
+            exit 1
+          fi
+          key_path="${RUNNER_TEMP}/play-service-account.json"
+          printf '%s' "$PLAY_SERVICE_ACCOUNT_JSON_B64" | tr -d '\n\r ' | base64 -d > "$key_path"
+          python3 -c "import json,sys; json.load(open(sys.argv[1],encoding='utf-8'))" "$key_path"
+
+      - name: Set up Ruby
+        if: ${{ inputs.play_track != 'none' }}
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          bundler-cache: false
+
+      - name: Install Fastlane
+        if: ${{ inputs.play_track != 'none' }}
+        run: bundle install --jobs 4 --retry 3
+
+      - name: Upload to Play (Fastlane)
+        if: ${{ inputs.play_track != 'none' }}
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ runner.temp }}/play-service-account.json
+          PLAY_AAB_PATH: release-assets/flamingo-v${{ needs.meta.outputs.version }}-playstore.aab
+        run: |
+          set -euo pipefail
+          case "${{ inputs.play_track }}" in
+            internal) bundle exec fastlane deploy_internal ;;
+            beta) bundle exec fastlane deploy_beta ;;
+            production) bundle exec fastlane deploy_production ;;
+            *) echo "Unexpected play_track"; exit 1 ;;
+          esac
